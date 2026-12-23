@@ -1,0 +1,28 @@
+{
+  "archive": "BeHarvestXi_iPad_Phase19_Corrected_Full_Source.zip",
+  "archive_bytes": 70986720,
+  "archive_sha256": "1cedc9a5b891b882f1dd213c4afd6fff266dcae5771857b5a700d18d561027b9",
+  "part_count": 4,
+  "parts": [
+    {
+      "file": "BeHarvestXi_Phase19_Source.part01",
+      "bytes": 19922944,
+      "sha256": "685401ee2fa776cfc04f61637c9a9df134236cd76ead483d087c86e0559c24c1"
+    },
+    {
+      "file": "BeHarvestXi_Phase19_Source.part02",
+      "bytes": 19922944,
+      "sha256": "bcf79d1045e21dd3f445174840ff22efd5416ae3fa7418020d13c43d98b73cea"
+    },
+    {
+      "file": "BeHarvestXi_Phase19_Source.part03",
+      "bytes": 19922944,
+      "sha256": "4574a66086c85141290f9958c58b0a0fec3da0e89ddac1318552842256438d14"
+    },
+    {
+      "file": "BeHarvestXi_Phase19_Source.part04",
+      "bytes": 11217888,
+      "sha256": "e11e1d0b0db6c3e0b388faffc8efd63003eb2bb4f4a1af709933d2a6d7971058"
+    }
+  ]
+}
