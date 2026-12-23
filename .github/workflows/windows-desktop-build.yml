@@ -1,0 +1,254 @@
+name: Build BeHarvestXi Windows Desktop
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "BeHarvestXi_Phase19_Source.part*"
+      - "UPLOAD_MANIFEST.json"
+      - ".github/workflows/windows-desktop-build.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: beharvestxi-windows-build
+  cancel-in-progress: true
+
+jobs:
+  windows-desktop:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout MCC source parts
+        uses: actions/checkout@v4
+
+      - name: Reassemble and verify source archive
+        shell: pwsh
+        run: |
+          $manifest = Get-Content UPLOAD_MANIFEST.json -Raw | ConvertFrom-Json
+          $out = Join-Path $env:RUNNER_TEMP "BeHarvestXi_Source.zip"
+          $stream = [System.IO.File]::Open($out, [System.IO.FileMode]::Create)
+          try {
+            foreach ($part in $manifest.parts) {
+              $path = Join-Path $PWD $part.file
+              if (!(Test-Path $path)) { throw "Missing source part: $($part.file)" }
+              $bytes = [System.IO.File]::ReadAllBytes($path)
+              if ($bytes.Length -ne $part.bytes) { throw "Size mismatch: $($part.file)" }
+              $sha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLower()
+              if ($sha -ne $part.sha256) { throw "SHA-256 mismatch: $($part.file)" }
+              $stream.Write($bytes, 0, $bytes.Length)
+            }
+          } finally { $stream.Dispose() }
+          $all = [System.IO.File]::ReadAllBytes($out)
+          $fullSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($all)).ToLower()
+          if ($all.Length -ne $manifest.archive_bytes -or $fullSha -ne $manifest.archive_sha256) {
+            throw "Reassembled source archive failed size/SHA-256 validation"
+          }
+          Write-Host "Verified source archive: $($all.Length) bytes; SHA-256 $fullSha"
+          "MCC_ARCHIVE=$out" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Extract MCC source
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "mcc-source"
+          New-Item -ItemType Directory -Force $root | Out-Null
+          Expand-Archive -LiteralPath $env:MCC_ARCHIVE -DestinationPath $root -Force
+          $app = Get-ChildItem $root -Filter app.py -Recurse | Select-Object -First 1
+          if (!$app) { throw "app.py not found in source archive" }
+          $mcc = $app.Directory.FullName
+          if (!(Test-Path (Join-Path $mcc "db.db"))) { throw "db.db seed missing" }
+          "MCC_ROOT=$mcc" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "MCC source root: $mcc"
+
+      - name: Create Windows desktop runtime
+        shell: pwsh
+        run: |
+          $launcher = @'
+          from __future__ import annotations
+          import os, shutil, sys, threading, time
+          from pathlib import Path
+          import webview
+          from waitress import serve
+
+          APP_NAME = "BeHarvestXi"
+          HOST = "127.0.0.1"
+          PORT = 5000
+
+          def resource_root():
+              if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+                  return Path(sys._MEIPASS)
+              return Path(__file__).resolve().parent
+
+          def app_data_dir():
+              base = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+              path = base / APP_NAME
+              path.mkdir(parents=True, exist_ok=True)
+              return path
+
+          def log(message):
+              try:
+                  p = app_data_dir() / "logs" / "desktop.log"
+                  p.parent.mkdir(parents=True, exist_ok=True)
+                  with p.open("a", encoding="utf-8") as f:
+                      f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {message}\n")
+              except Exception:
+                  pass
+
+          def prepare_database():
+              seed = resource_root() / "db.db"
+              live = app_data_dir() / "db.db"
+              if not live.exists():
+                  if not seed.is_file():
+                      raise FileNotFoundError("Bundled db.db seed is missing; refusing to create an empty database.")
+                  shutil.copy2(seed, live)
+                  log(f"Initialized local database from bundled seed: {live}")
+              if not live.is_file() or live.stat().st_size == 0:
+                  raise RuntimeError(f"Database missing or empty: {live}")
+              return live
+
+          def main():
+              db = prepare_database()
+              os.chdir(app_data_dir())
+              for key in ("MCC_DB_PATH", "MCC_DATABASE", "DATABASE", "DB_PATH", "SQLITE_DATABASE"):
+                  os.environ[key] = str(db)
+              from app import app
+              def run_server():
+                  log(f"Starting MCC server at http://{HOST}:{PORT}; database={db}")
+                  serve(app, host=HOST, port=PORT, threads=8)
+              threading.Thread(target=run_server, daemon=True, name="MCC-Waitress").start()
+              window = webview.create_window(
+                  "BeHarvestXi Market Command Center",
+                  f"http://{HOST}:{PORT}",
+                  width=1440, height=920, min_size=(1024, 680),
+                  text_select=True
+              )
+              webview.start()
+              log("Desktop window closed.")
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except Exception as exc:
+                  log(f"FATAL: {exc!r}")
+                  raise
+          '@
+          Set-Content -Path (Join-Path $env:MCC_ROOT "beharvestxi_windows.py") -Value $launcher -Encoding utf8
+
+          $spec = @'
+          from PyInstaller.utils.hooks import collect_submodules
+          from pathlib import Path
+          ROOT = Path(SPECPATH).resolve()
+          hidden = []
+          for package in ("routes", "utils", "webview"):
+              hidden += collect_submodules(package)
+          a = Analysis(
+              [str(ROOT / "beharvestxi_windows.py")],
+              pathex=[str(ROOT)],
+              binaries=[],
+              datas=[
+                  (str(ROOT / "templates"), "templates"),
+                  (str(ROOT / "static"), "static"),
+                  (str(ROOT / "db.db"), "."),
+              ],
+              hiddenimports=hidden,
+              hookspath=[],
+              hooksconfig={},
+              runtime_hooks=[],
+              excludes=["tkinter", "streamlit", "mcp", "pytest"],
+              noarchive=False,
+          )
+          pyz = PYZ(a.pure)
+          exe = EXE(
+              pyz, a.scripts, [], exclude_binaries=True,
+              name="BeHarvestXi", debug=False, bootloader_ignore_signals=False,
+              strip=False, upx=False, console=False, disable_windowed_traceback=False,
+          )
+          coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="BeHarvestXi")
+          '@
+          Set-Content -Path (Join-Path $env:MCC_ROOT "BeHarvestXi-Windows.spec") -Value $spec -Encoding utf8
+
+          $iss = @'
+          [Setup]
+          AppId={{B8D2E9C0-7D3A-4A8B-9C42-4F0D0E7A6211}
+          AppName=BeHarvestXi Market Command Center
+          AppVersion=1.0.0
+          AppPublisher=BeHarvestXi
+          DefaultDirName={autopf}\BeHarvestXi
+          DefaultGroupName=BeHarvestXi
+          OutputDir=.
+          OutputBaseFilename=BeHarvestXi_Windows_Setup
+          Compression=lzma2
+          SolidCompression=yes
+          WizardStyle=modern
+          ArchitecturesInstallIn64BitMode=x64
+          PrivilegesRequired=admin
+          UninstallDisplayIcon={app}\BeHarvestXi.exe
+
+          [Files]
+          Source: "dist\BeHarvestXi\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
+          Source: "MicrosoftEdgeWebView2Setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
+
+          [Icons]
+          Name: "{group}\BeHarvestXi Market Command Center"; Filename: "{app}\BeHarvestXi.exe"
+          Name: "{autodesktop}\BeHarvestXi Market Command Center"; Filename: "{app}\BeHarvestXi.exe"; Tasks: desktopicon
+
+          [Tasks]
+          Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
+
+          [Run]
+          Filename: "{tmp}\MicrosoftEdgeWebView2Setup.exe"; Parameters: "/silent /install"; StatusMsg: "Installing Microsoft Edge WebView2 Runtime..."; Flags: waituntilterminated
+          Filename: "{app}\BeHarvestXi.exe"; Description: "Launch BeHarvestXi"; Flags: postinstall nowait skipifsilent
+          '@
+          Set-Content -Path (Join-Path $env:MCC_ROOT "BeHarvestXi-Windows.iss") -Value $iss -Encoding utf8
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x64"
+          cache: pip
+
+      - name: Install MCC and Windows packaging dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip wheel
+          python -m pip install -r "$env:MCC_ROOT\requirements-existing-mac.txt"
+          python -m pip install waitress==3.0.2 pywebview==5.4 pyinstaller==6.22.3
+
+      - name: Validate Python source
+        shell: pwsh
+        run: |
+          python -m compileall -q "$env:MCC_ROOT"
+          if ($LASTEXITCODE -ne 0) { throw "Python syntax validation failed" }
+          python -c "import sqlite3, pathlib; p=pathlib.Path(r'$env:MCC_ROOT\db.db'); c=sqlite3.connect(p); print('SQLite quick_check:', c.execute('PRAGMA quick_check').fetchone()[0]); c.close()"
+
+      - name: Build Windows desktop application
+        shell: pwsh
+        run: |
+          Set-Location $env:MCC_ROOT
+          python -m PyInstaller --noconfirm --clean BeHarvestXi-Windows.spec
+          if (!(Test-Path "dist\BeHarvestXi\BeHarvestXi.exe")) { throw "PyInstaller did not produce BeHarvestXi.exe" }
+
+      - name: Download Microsoft WebView2 Evergreen Bootstrapper
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile (Join-Path $env:MCC_ROOT "MicrosoftEdgeWebView2Setup.exe")
+          if ((Get-Item (Join-Path $env:MCC_ROOT "MicrosoftEdgeWebView2Setup.exe")).Length -lt 100000) { throw "WebView2 bootstrapper download appears invalid" }
+
+      - name: Build Windows installer
+        uses: Minionguyjpro/Inno-Setup-Action@v1.2.2
+        with:
+          path: ${{ env.MCC_ROOT }}\BeHarvestXi-Windows.iss
+          options: /O+
+
+      - name: Publish Windows installer and portable build
+        uses: actions/upload-artifact@v4
+        with:
+          name: BeHarvestXi-Windows-Desktop
+          path: |
+            ${{ env.MCC_ROOT }}\BeHarvestXi_Windows_Setup.exe
+            ${{ env.MCC_ROOT }}\dist\BeHarvestXi
+            ${{ env.MCC_ARCHIVE }}
+          if-no-files-found: error
+          retention-days: 30
